@@ -5,6 +5,9 @@ Run [Claude Code](https://code.claude.com/docs) against a local coding model on 
 
 Everything stays on your PC: no API key, no usage costs. Plain `claude` keeps using your normal Claude login.
 
+The setup installs only what running the model needs: llama.cpp, the model and, if missing, Claude Code. If you want
+Claude Code to run the code it writes, install that language yourself (for example Python: `winget install Python.Python.3.14`).
+
 ## Install
 
 Open **Windows Terminal** (PowerShell, as your normal user, not as administrator) and paste:
@@ -29,16 +32,16 @@ claude-local
 | GPU             | AMD Radeon RX 9070 XT, 16 GB VRAM    | any GPU with Vulkan drivers, 12-16 GB VRAM |
 | RAM             | 32 GB                                | 32 GB (less: use a smaller context)        |
 | Disk            | -                                    | ~26 GB free                                |
-| OS              | Windows 11                           | Windows 10/11 with `winget`                |
+| OS              | Windows 11                           | Windows 10 (1803 or later)                 |
 
 Speed on the tested PC: about 38 tokens/s, a ~30 s model load.
 
 ## What the setup does
 
 1. Checks GPU memory, RAM, disk space and the PowerShell script policy (sets it to `RemoteSigned` for your user if scripts are blocked).
-2. Installs, if missing: Python 3.14 (`winget`), [aria2](https://aria2.github.io/) for a fast multi-connection download, and Claude Code (official installer).
+2. Installs Claude Code with its official installer, if missing. Nothing else is installed beyond what running the model needs.
 3. Downloads llama.cpp build `b12977` (release v1.1.1, Vulkan, x64) and verifies its SHA-256.
-4. Downloads the model, [`lmstudio-community/Qwen3.6-35B-A3B-GGUF`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF) `Q4_K_M` (~21 GB), to `%USERPROFILE%\models\Qwen3.6-35B-A3B-GGUF`. An existing copy, including one downloaded by LM Studio, is reused.
+4. Downloads the model, [`lmstudio-community/Qwen3.6-35B-A3B-GGUF`](https://huggingface.co/lmstudio-community/Qwen3.6-35B-A3B-GGUF) `Q4_K_M` (~21 GB), to `%USERPROFILE%\models\Qwen3.6-35B-A3B-GGUF`. An existing copy, including one downloaded by LM Studio, is reused. It uses Windows' built-in `curl`, or [aria2](https://aria2.github.io/) with 16 connections if you have it installed (`winget install aria2.aria2`), which can be much faster on some connections. An interrupted download resumes when you run the setup again.
 5. Writes the server settings to `%USERPROFILE%\llama.cpp\local-qwen.json`.
 6. Adds the commands below to your Windows PowerShell profile (between `# >>> local-qwen` / `# <<< local-qwen` markers).
 7. Starts `llama-server` and tests it end to end.
@@ -89,7 +92,6 @@ Pass options to the setup like this:
 | `-ContextLength N` | `32768`                                  | Smaller if the model fails to load on a PC with less memory |
 | `-Port N`          | `8080`                                   | If something else already uses port 8080               |
 | `-ModelDir PATH`   | `%USERPROFILE%\models\Qwen3.6-35B-A3B-GGUF` | Download the model to another drive                  |
-| `-SkipPython`      | off                                      | Don't install Python                                   |
 
 Extra `llama-server` options can be added to `ExtraArgs` in `%USERPROFILE%\llama.cpp\local-qwen.json`; re-running the setup keeps them.
 
@@ -98,7 +100,7 @@ Extra `llama-server` options can be added to `ExtraArgs` in `%USERPROFILE%\llama
 1. `Stop-LocalQwen`
 2. Delete the block between `# >>> local-qwen (LocalQwenSetup) >>>` and `# <<< local-qwen (LocalQwenSetup) <<<` in your profile (`notepad $PROFILE`).
 3. Delete `%USERPROFILE%\llama.cpp`, `%USERPROFILE%\models\Qwen3.6-35B-A3B-GGUF` and `%USERPROFILE%\claude-local-setup`.
-4. Optionally remove the apps it installed: `winget uninstall aria2.aria2`, `winget uninstall Python.Python.3.14`.
+4. Optionally uninstall Claude Code, if the setup installed it and you don't use it otherwise.
 
 ## Files
 

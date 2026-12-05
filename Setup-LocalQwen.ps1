@@ -10,10 +10,10 @@
         local-qwen.ps1                claude-local / Start-LocalQwen / Stop-LocalQwen, added to your PowerShell profile
 
     Steps (each is skipped if already done, so the script is safe to re-run; no manual steps):
-      1. Checks hardware, disk space, winget, PowerShell script policy
-      2. Installs aria2, Python 3.14 and Claude Code if missing
+      1. Checks hardware, disk space and the PowerShell script policy
+      2. Installs Claude Code if missing (nothing else is installed beyond what running the model needs)
       3. Downloads llama.cpp (pinned, tested build, Vulkan) and checks its SHA-256
-      4. Downloads the model (~21 GB) with aria2, or reuses an existing copy (e.g. from LM Studio)
+      4. Downloads the model (~21 GB) with Windows' built-in curl (or aria2, much faster, if you have it), or reuses an existing copy (e.g. from LM Studio)
       5. Writes the server settings to ~\llama.cpp\local-qwen.json
       6. Adds claude-local to your Windows PowerShell profile
       7. Starts llama-server and tests it end to end
@@ -25,8 +25,7 @@
 param(
     [int]$ContextLength = 32768,
     [int]$Port = 8080,
-    [string]$ModelDir = (Join-Path $env:USERPROFILE 'models\Qwen3.6-35B-A3B-GGUF'),
-    [switch]$SkipPython
+    [string]$ModelDir = (Join-Path $env:USERPROFILE 'models\Qwen3.6-35B-A3B-GGUF')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,15 +60,6 @@ function Confirm-Continue([string]$Question) {
 
 function Update-SessionPath {
     $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
-}
-
-function Install-WingetPackage([string]$Id, [string[]]$Extra = @()) {
-    $listed = (winget list --id $Id -e --accept-source-agreements | Out-String)
-    if ($listed -match [regex]::Escape($Id)) { Write-Ok "$Id already installed"; return }
-    Write-Note "Installing $Id ..."
-    winget install --id $Id -e --source winget --accept-package-agreements --accept-source-agreements --silent @Extra
-    if ($LASTEXITCODE -ne 0) { throw "winget install $Id failed (exit code $LASTEXITCODE)." }
-    Write-Ok "$Id installed"
 }
 
 function Find-ExistingModel {
@@ -118,11 +108,7 @@ $drive = Get-PSDrive -Name $ModelDir.Substring(0, 1)
 $freeGB = [math]::Round($drive.Free / 1GB, 1)
 Write-Note "Free space on $($drive.Name): $freeGB GB"
 if (-not $existingModel -and $freeGB -lt 26) {
-    throw "Only $freeGB GB free on $($drive.Name):. The model needs ~21 GB plus room for llama.cpp and Python (26 GB recommended)."
-}
-
-if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-    throw 'winget is missing. Install "App Installer" from the Microsoft Store, then run this again.'
+    throw "Only $freeGB GB free on $($drive.Name):. The model needs ~21 GB plus room for llama.cpp (26 GB recommended)."
 }
 
 # The profile that defines claude-local is a script, so script execution must be allowed for your user.
@@ -137,9 +123,7 @@ if ($effective -in 'Restricted', 'AllSigned', 'Undefined') {
 }
 
 # ---------------------------------------------------------------------------
-Write-Step '2/7  Installing apps'
-if (-not $existingModel) { Install-WingetPackage 'aria2.aria2' }
-if (-not $SkipPython) { Install-WingetPackage 'Python.Python.3.14' @('--scope', 'user') }
+Write-Step '2/7  Claude Code'
 Update-SessionPath
 
 if (Get-Command claude -ErrorAction SilentlyContinue) {
@@ -189,14 +173,26 @@ if ($existingModel) {
         $aria = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet') -Recurse -Filter aria2c.exe -ErrorAction SilentlyContinue |
             Select-Object -First 1 -ExpandProperty FullName
     }
-    if (-not $aria) { throw 'aria2c.exe not found after installing aria2.' }
+    $curl = Join-Path $env:WINDIR 'System32\curl.exe'   # built into Windows 10 (1803+) and 11
+    if (-not $aria -and -not (Test-Path $curl)) { throw "Neither aria2c nor $curl found to download the model." }
     New-Item -ItemType Directory -Force $ModelDir | Out-Null
     $modelPath = Join-Path $ModelDir $ModelName
+    # A partial file from aria2 is written in scattered pieces, so curl can't resume it: start over.
+    if (-not $aria -and (Test-Path "$modelPath.aria2")) { Remove-Item $modelPath, "$modelPath.aria2" -Force -ErrorAction SilentlyContinue }
+    if (-not $aria) {
+        Write-Note 'Using Windows'' built-in curl (one connection). If it is slow, you can stop it (Ctrl+C), install aria2'
+        Write-Note 'yourself (winget install aria2.aria2) for 16 connections, and run the setup again: it resumes the download.'
+    }
     for ($try = 1; $try -le 3; $try++) {
         Write-Note "Downloading $ModelName ($([math]::Round($ModelSize / 1GB, 1)) GB), attempt $try ..."
-        # 16 connections; IPv6 off because it failed with "unreachable network" on the original PC's network.
-        & $aria -c -x 16 -s 16 -k 20M --file-allocation=none --disable-ipv6=true --auto-file-renaming=false `
-            --console-log-level=warn --summary-interval=15 -d $ModelDir -o $ModelName $ModelUrl
+        if ($aria) {
+            # 16 connections; IPv6 off because it failed with "unreachable network" on the original PC's network.
+            & $aria -c -x 16 -s 16 -k 20M --file-allocation=none --disable-ipv6=true --auto-file-renaming=false `
+                --console-log-level=warn --summary-interval=15 -d $ModelDir -o $ModelName $ModelUrl
+        } else {
+            # -C - resumes a partial download; --fail stops on HTTP errors instead of saving an error page.
+            & $curl -L --fail -C - --retry 5 --retry-delay 5 -o $modelPath $ModelUrl
+        }
         if ($LASTEXITCODE -eq 0) { break }
         Start-Sleep -Seconds 5
     }
