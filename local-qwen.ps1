@@ -1,9 +1,9 @@
 # >>> local-qwen (LocalQwenSetup) >>>
 # Local Qwen model for Claude Code, served by llama.cpp's llama-server. Settings: ~\llama.cpp\local-qwen.json
 #   claude-local [claude args]   start the server if needed, then run Claude Code against it
-#   Start-LocalQwen              start the server (loading the model takes ~30 s)
-#   Stop-LocalQwen               stop it and free the ~15 GB of VRAM and RAM it holds
-# Plain `claude` keeps using your normal login.
+#   Start-LocalQwen              start the server (loading the model takes 30 s or more)
+#   Stop-LocalQwen               stop it and free the VRAM and RAM the model holds
+# Plain `claude` keeps using your normal login. To switch models, run the LocalQwenSetup script again.
 function Get-LocalQwenConfig {
     $f = Join-Path $env:USERPROFILE 'llama.cpp\local-qwen.json'
     if (-not (Test-Path $f)) { throw "Missing $f. Run the LocalQwenSetup script first." }
@@ -22,9 +22,12 @@ function Start-LocalQwen {
     $p = $null
     if (-not (Get-NetTCPConnection -LocalPort $c.Port -State Listen -ErrorAction SilentlyContinue)) {
         $argList = @('-m', "`"$($c.Model)`"", '--no-mmproj', '-c', $c.ContextLength, '-np', '1', '-a', $c.Alias,
-            '--chat-template-file', "`"$($c.Template)`"", '--host', '127.0.0.1', '--port', $c.Port,
-            '--log-file', "`"$log`"") + @($c.ExtraArgs | Where-Object { $_ })
-        Write-Host 'Starting llama-server (loading the model takes about 30 s) ...'
+            '--host', '127.0.0.1', '--port', $c.Port, '--log-file', "`"$log`"")
+        # No template file means the model's own chat template (inside the GGUF) is used.
+        if ($c.Template) { $argList += @('--chat-template-file', "`"$($c.Template)`"") }
+        $argList += @($c.ExtraArgs | Where-Object { $_ })
+        $name = if ($c.ModelName) { $c.ModelName } else { $c.Alias }
+        Write-Host "Starting llama-server with $name (loading the model takes 30 s or more) ..."
         Remove-Item $log, "$log.out" -ErrorAction SilentlyContinue
         # Started through WMI so it is fully detached: it keeps running after this window closes and
         # never holds on to the caller's console or output pipe.
