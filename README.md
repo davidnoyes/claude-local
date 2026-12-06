@@ -82,7 +82,10 @@ A local model has a far smaller context window than Claude, so `claude-local` se
 
 - `CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768`: otherwise Claude Code assumes 1M tokens for an unknown model and never compacts in time.
 - `CLAUDE_CODE_MAX_OUTPUT_TOKENS=4096`: the auto-compact reserve is about 13K plus this value.
-- `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1`, `--strict-mcp-config` and `--tools PowerShell,Read,Edit,Write,Glob,Grep`: cuts ~16K of tool definitions to ~5K, leaving room for the actual work.
+- `CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1`, `--strict-mcp-config` and `--tools Bash,PowerShell,Read,Edit,Write,Glob,Grep,TaskStop,WebFetch`: cuts ~17K tokens of tool definitions to ~7K, leaving room for the actual work.
+  - The shell tool is `Bash` (Git Bash) on PCs with Git for Windows and `PowerShell` otherwise; Claude Code ignores the one that doesn't exist.
+  - `TaskStop` stops commands the model runs in the background, such as a dev server. `WebFetch` reads web pages, summarised by the local model.
+  - Left out: `WebSearch` (it runs on Anthropic's servers, so it can't work with a local model), subagents (`Task`, ~1.5K tokens, and the server answers one request at a time), notebooks, scheduling and agent-team tools.
 - `--permission-mode acceptEdits` by default: auto mode needs a Claude model as its safety classifier. Pass your own `--permission-mode` to override.
 
 ### The chat template fix

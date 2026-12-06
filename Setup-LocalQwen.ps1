@@ -288,7 +288,14 @@ $cu = Get-ExecutionPolicy -Scope CurrentUser
 $lm = Get-ExecutionPolicy -Scope LocalMachine
 $effective = if ($cu -ne 'Undefined') { $cu } else { $lm }
 if ($effective -in 'Restricted', 'AllSigned', 'Undefined') {
-    Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force
+    # When this script itself runs with -ExecutionPolicy Bypass (as install.ps1 and Setup.cmd start it), the new
+    # setting is saved but PowerShell then throws a SecurityException saying it is overridden for this process. So
+    # ignore that and check what was actually saved.
+    try { Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned -Force -ErrorAction Stop }
+    catch [System.Security.SecurityException] { }
+    if ((Get-ExecutionPolicy -Scope CurrentUser) -ne 'RemoteSigned') {
+        throw 'Could not set the PowerShell script policy for your user to RemoteSigned (a Group Policy may block it). claude-local is loaded from your PowerShell profile, which needs it.'
+    }
     Write-Ok 'PowerShell script policy for your user set to RemoteSigned (needed to load your profile)'
 } else {
     Write-Ok "PowerShell script policy: $effective"

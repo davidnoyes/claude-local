@@ -85,8 +85,12 @@ function claude-local {
     }
     foreach ($k in $vars.Keys) { Set-Item "Env:$k" $vars[$k] }
 
-    # Only the core coding tools and no MCP servers (on Windows the shell tool is PowerShell, not Bash): cuts ~16K of tool definitions down to ~5K.
-    $extra = @('--strict-mcp-config', '--tools', 'PowerShell,Read,Edit,Write,Glob,Grep')
+    # Only the core coding tools and no MCP servers: cuts ~17K tokens of tool definitions down to ~7K.
+    # The Windows shell tool is Bash (Git Bash) when Git for Windows is installed and PowerShell otherwise; names that
+    # don't exist on this PC are ignored, so both are listed. TaskStop stops commands run in the background (e.g. a dev
+    # server); WebFetch reads web pages and summarises them with the local model. WebSearch is left out: it runs on
+    # Anthropic's servers, so it can't work against llama-server.
+    $extra = @('--strict-mcp-config', '--tools', 'Bash,PowerShell,Read,Edit,Write,Glob,Grep,TaskStop,WebFetch')
     # Auto mode needs a Claude classifier, so default to acceptEdits unless a mode is passed explicitly.
     if (-not ($args -match '^--permission-mode' -or $args -contains '--dangerously-skip-permissions')) {
         $extra += @('--permission-mode', 'acceptEdits')
