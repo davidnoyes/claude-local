@@ -15,6 +15,8 @@
       3  Qwen4 35B-A3B Uncensored, AtomicChat AD-IQ4_XS (35 GB)
       4  any other public GGUF model on Hugging Face: give its name and pick a file from its list
     Run the script again to switch models; downloaded models are kept, so switching back needs no new download.
+    The model's vision projector (mmproj, about 0.9 GB) is downloaded too, so Claude Code can show the model screenshots
+    and images. It runs on the CPU, keeping all VRAM for the model, and costs about 1-3 GB of RAM. Skip it with -NoVision.
 
     Steps (each is skipped if already done, so the script is safe to re-run):
       1. Checks hardware, asks which model, checks disk space and the PowerShell script policy
@@ -28,16 +30,18 @@
 
 .PARAMETER Model          1, 2 or 3 for the models above, or another Hugging Face model: owner/name, owner/name:QUANT or its URL. Asked if left out.
 .PARAMETER Quant          With another model: the quant to use, e.g. Q4_K_M. Asked if left out and the model has several.
-.PARAMETER ContextLength  Context window in tokens (default 32768; lower it on PCs with less than 16 GB VRAM / 32 GB RAM).
+.PARAMETER ContextLength  Context window in tokens. Default: 131072 for Qwen4 on 16 GB cards (benchmarked), 32768 otherwise.
 .PARAMETER Port           Local port for llama-server (default 8080).
 .PARAMETER ModelDir       Where to download the model if no copy exists (default ~\models\<owner>\<name>).
+.PARAMETER NoVision       Don't download or load the vision projector (mmproj): saves about 1 GB of disk and 1-3 GB of RAM.
 #>
 param(
     [string]$Model = '',
     [string]$Quant = '',
-    [int]$ContextLength = 32768,
+    [int]$ContextLength = 0,
     [int]$Port = 8080,
-    [string]$ModelDir = ''
+    [string]$ModelDir = '',
+    [switch]$NoVision
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,36 +65,89 @@ function New-ModelFile([string]$Path, [int64]$Size, [string]$Sha256) {
     [pscustomobject]@{ Path = $Path; Size = $Size; Sha256 = $Sha256 }
 }
 
+# llama-server settings per model family (a preset's Tuning). Benchmarked on 2026-12-11 with Qwen4 Uncensored on an
+# RX 9070 XT (16 GB VRAM), 32 GB RAM and the Vulkan build above: output went from 27 to 52 tokens/s and prompt
+# reading from 317 to 2,038 tokens/s, with the same answers. Written to the config's TunedArgs on every run; your
+# own ExtraArgs come after them on the command line, so they override these.
+$TunedCommon = @('-fa', 'on', '-b', '2048', '-ub', '2048', '-ctk', 'q8_0', '-ctv', 'q8_0')
+$TunedQwen4 = @(
+    # Qwen4 GGUFs carry a built-in draft head (MTP); on its own it took output from 36 to 52 tokens/s.
+    # The draft gets a small batch and an 8-bit cache so it fits next to the model.
+    '--spec-type', 'draft-mtp', '--spec-draft-n-max', '3', '--spec-draft-n-ubatch', '512', '-ctkd', 'q8_0', '-ctvd', 'q8_0',
+    # Per-layer token embeddings stay in RAM and are read on demand, leaving VRAM for the experts.
+    '-ot', 'per_layer-token_embd=CPU', '--load-mode', 'none', '--lazy-mode', 'on',
+    # Qwen's recommended sampling.
+    '--temp', '1.0', '--top-p', '0.95', '--top-k', '20', '--min-p', '0.0'
+)
+# Where the MoE experts go, measured on a 16 GB card only. On other cards llama.cpp's automatic fitting decides.
+$Tuned16GB = @('-ngl', '99', '-ncmoe', '32', '--moe-cache-mib', '2000', '--moe-cache-cpu-share', '0.5')
+
+function Get-TunedSettings($M) {
+    $s = [pscustomobject]@{ Args = @(); Context = 32768; Note = 'llama.cpp defaults (no tuned settings for this model)' }
+    if ($M.Tuning -eq 'qwen4') {
+        if ($vramGB -ge 15 -and $vramGB -lt 20) {
+            $s.Args = $Tuned16GB + $TunedCommon + $TunedQwen4; $s.Context = 131072
+            $s.Note = 'tuned for Qwen4 on 16 GB cards (benchmarked)'
+        } else {
+            $s.Args = $TunedCommon + $TunedQwen4
+            $s.Note = 'Qwen4 speed settings; llama.cpp splits it between GPU and RAM itself (only benchmarked on 16 GB cards)'
+        }
+    } elseif ($M.Tuning -eq 'qwen36') {
+        $s.Args = $TunedCommon
+        $s.Note = 'general speed settings (not benchmarked on this model)'
+    }
+    $s
+}
+
+# Earlier versions kept these settings in ExtraArgs: drop the flags TunedArgs now sets (each with its value).
+function Remove-TunedFlags([string[]]$Have, [string[]]$Tuned) {
+    $flags = @($Tuned | Where-Object { $_ -match '^-' -and $_ -notmatch '^-\d' })
+    $out = @(); $i = 0
+    while ($i -lt $Have.Count) {
+        if ($flags -contains $Have[$i]) {
+            $i++
+            if ($i -lt $Have.Count -and ($Have[$i] -notmatch '^-' -or $Have[$i] -match '^-\d')) { $i++ }
+            continue
+        }
+        $out += $Have[$i]; $i++
+    }
+    $out   # callers wrap the result in @()
+}
+
 # The built-in choices. Downloads are pinned to the repo commit (Revision) the sizes and SHA-256s below were read from
 # on 2026-12-06, so a later re-upload on Hugging Face cannot change what gets installed.
 # Template: only Qwen3.6 needs the fixed template; Qwen4's own template (inside the GGUF) already accepts
 # system messages in the middle of a conversation.
+# Mmproj: the vision projector from the same repo and revision; F16 where offered, as BF16 is less well supported on some backends.
 $Presets = @(
     [pscustomobject]@{
         Name = 'Qwen4 35B-A3B'; Detail = 'unsloth UD-IQ4_XS'; Note = 'recommended'
         Repo = 'unsloth/Qwen4-35B-A3B-GGUF'; Revision = '85a51187d937d87d799be9a10fa30732ee31432c'
-        Alias = 'qwen4-35b-a3b'; Template = $null; Dir = $null
+        Alias = 'qwen4-35b-a3b'; Template = $null; Dir = $null; Tuning = 'qwen4'
         Files = @(
             (New-ModelFile 'UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf' 20516282464 '513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c'),
             (New-ModelFile 'UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf' 11520258240 '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4')
         )
+        Mmproj = (New-ModelFile 'mmproj-F16.gguf' 899283200 '3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6')
     },
     [pscustomobject]@{
         Name = 'Qwen3.6 35B-A3B'; Detail = 'lmstudio-community Q4_K_M'; Note = ''
         Repo = 'lmstudio-community/Qwen3.6-35B-A3B-GGUF'; Revision = '68a34855558af61cbef0324d31f411be8a506b08'
-        Alias = 'qwen3.6-35b-a3b'; Template = 'qwen36-template-fixed.jinja'
+        Alias = 'qwen3.6-35b-a3b'; Template = 'qwen36-template-fixed.jinja'; Tuning = 'qwen36'
         Dir = (Join-Path $ModelsRoot 'Qwen3.6-35B-A3B-GGUF')   # where earlier versions of this script downloaded it
         Files = @(
             (New-ModelFile 'Qwen3.6-35B-A3B-Q4_K_M.gguf' 21166757728 '4ac6a06bce551257267f49ad2226f8671a22519ccc1a4dde9d5b433d1f2a410d')
         )
+        Mmproj = (New-ModelFile 'mmproj-Qwen3.6-35B-A3B-BF16.gguf' 902822016 'e5c205cec2fd28f66c3895e4040021ab994b860323c3db8531640305ff49b322')
     },
     [pscustomobject]@{
         Name = 'Qwen4 35B-A3B Uncensored'; Detail = 'AtomicChat AD-IQ4_XS'; Note = 'refusals removed; third-party edit'
         Repo = 'AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF'; Revision = 'ba0c5c9d155d34392e68273e50d182deee651f1d'
-        Alias = 'qwen4-35b-a3b-uncensored'; Template = $null; Dir = $null
+        Alias = 'qwen4-35b-a3b-uncensored'; Template = $null; Dir = $null; Tuning = 'qwen4'
         Files = @(
             (New-ModelFile 'Qwen4-35B-A3B-Uncensored-AD-IQ4_XS.gguf' 35430220064 'b67d10ea4ec58280bf634092cd95f41dd3ae76c2cafde725998525240286f30b')
         )
+        Mmproj = (New-ModelFile 'mmproj-Qwen4-35B-A3B-F16.gguf' 899283104 '2cbab98319622627295d8bc182e79e504e5417c868633119fe1c0037561f1855')
     }
 )
 
@@ -169,9 +226,14 @@ function Select-CustomModel([string]$Spec, [string]$QuantWanted) {
     $tree = Invoke-HfApi "models/$repo/tree/$($info.sha)?recursive=true"
 
     $groups = @{}
+    $projectors = @()
     foreach ($e in @($tree)) {
         if ($e.type -ne 'file' -or $e.path -notmatch '\.gguf$') { continue }
         $leaf = ($e.path -split '/')[-1]
+        if ($leaf -match '^mmproj') {
+            $rank = if ($leaf -match '(?i)f16') { if ($leaf -match '(?i)bf16') { 1 } else { 0 } } elseif ($leaf -match '(?i)f32') { 2 } else { 3 }
+            $projectors += [pscustomobject]@{ Rank = $rank; File = (New-ModelFile $e.path ([int64]$e.size) $(if ($e.lfs) { $e.lfs.oid } else { $null })) }
+        }
         if ($leaf -match '^(mmproj|mtp-|imatrix)' -or $leaf -match '(?i)lora') { continue }   # vision, speculative-decoding, calibration and adapter side files
         $key = $e.path -replace '-\d{5}-of-\d{5}\.gguf$', ''
         if (-not $groups.ContainsKey($key)) { $groups[$key] = New-Object System.Collections.ArrayList }
@@ -208,8 +270,10 @@ function Select-CustomModel([string]$Spec, [string]$QuantWanted) {
     [pscustomobject]@{
         Name = $pick.Name; Detail = $repo; Note = ''
         Repo = $repo; Revision = $info.sha
-        Alias = ($name -replace '(?i)[-_.]gguf$', '').ToLower(); Template = $null; Dir = $null
+        Alias = ($name -replace '(?i)[-_.]gguf$', '').ToLower(); Template = $null; Dir = $null; Tuning = $null
         Files = $pick.Files
+        # Prefer F16, then BF16, then F32 (smaller, and BF16 is less well supported on some backends).
+        Mmproj = ($projectors | Sort-Object Rank, { $_.File.Size } | Select-Object -First 1 -ExpandProperty File)
     }
 }
 
@@ -262,6 +326,9 @@ $Choice = Select-Model
 $modelBytes = Get-ModelBytes $Choice
 $modelDirFinal = Get-ModelDir $Choice
 Write-Ok "model: $($Choice.Name) ($($Choice.Detail), $(Format-GB $modelBytes))"
+$Tuned = Get-TunedSettings $Choice
+if ($ContextLength -le 0) { $ContextLength = $Tuned.Context }
+Write-Note "server settings: $($Tuned.Note); context $ContextLength tokens"
 
 if ($vramGB -gt 0 -and ($modelBytes / 1GB) -gt ($vramGB + $ramGB - 8)) {
     Write-Caution "This model ($(Format-GB $modelBytes)) is close to or above this PC's $vramGB GB VRAM + $ramGB GB RAM. It may not load at $ContextLength tokens of context, or may run very slowly."
@@ -270,9 +337,14 @@ if ($vramGB -gt 0 -and ($modelBytes / 1GB) -gt ($vramGB + $ramGB - 8)) {
 }
 
 # Which files are already here, and which still need downloading.
-$plan = @(foreach ($f in $Choice.Files) {
-    [pscustomobject]@{ File = $f; Existing = (Find-ModelFile $Choice $f); Dest = (Get-LocalPath $modelDirFinal $f.Path) }
+$planFiles = @($Choice.Files)
+if (-not $NoVision -and $Choice.Mmproj) { $planFiles += $Choice.Mmproj }   # last, so $plan[0] stays the model's first file
+$plan = @(foreach ($f in $planFiles) {
+    [pscustomobject]@{ File = $f; Existing = (Find-ModelFile $Choice $f); Dest = (Get-LocalPath $modelDirFinal $f.Path); IsMmproj = ($f -eq $Choice.Mmproj) }
 })
+if ($NoVision) { Write-Note 'Vision: off (-NoVision)' }
+elseif ($Choice.Mmproj) { Write-Note "Vision: on, with $(($Choice.Mmproj.Path -split '/')[-1]) ($(Format-GB $Choice.Mmproj.Size)); skip it with -NoVision" }
+else { Write-Note 'Vision: this model repo has no vision projector (mmproj), so images are not supported' }
 $toDownload = @($plan | Where-Object { -not $_.Existing })
 $downloadBytes = [int64](($toDownload | ForEach-Object { $_.File.Size } | Measure-Object -Sum).Sum)
 
@@ -403,9 +475,21 @@ if ($Choice.Template) {
     Copy-Item (Join-Path $Here $Choice.Template) $templatePath -Force
 }
 $extraArgs = @()
+$mmproj = ''
+$mmprojItem = $plan | Where-Object IsMmproj | Select-Object -First 1
+if ($mmprojItem) { $mmproj = $mmprojItem.Existing }
 if (Test-Path $ConfigFile) {   # keep any extra llama-server options added by hand
     $old = Get-Content $ConfigFile -Raw | ConvertFrom-Json
     if ($old.ExtraArgs) { $extraArgs = @($old.ExtraArgs) }
+    if (-not $old.PSObject.Properties['TunedArgs'] -and $Tuned.Args -and $extraArgs) {
+        $before = $extraArgs.Count
+        $extraArgs = @(Remove-TunedFlags $extraArgs $Tuned.Args)
+        if ($extraArgs.Count -lt $before) { Write-Note 'moved the settings that are now built in out of your extra llama-server options' }
+    }
+    # Keep a vision projector set up by hand for a model whose repo has none, but only for the same model
+    # (a projector belongs to one model) and not with -NoVision.
+    if (-not $mmproj -and -not $NoVision -and $old.PSObject.Properties['Mmproj'] -and $old.Mmproj -and
+        $old.Model -eq $modelPath -and (Test-Path -LiteralPath $old.Mmproj)) { $mmproj = $old.Mmproj }
 }
 $config = [ordered]@{
     Server        = $ServerExe
@@ -413,10 +497,12 @@ $config = [ordered]@{
     Repo          = $Choice.Repo
     Model         = $modelPath
     Template      = $templatePath   # empty: use the chat template inside the GGUF
+    Mmproj        = $mmproj         # vision projector; empty: no vision (saves RAM)
     Alias         = $Choice.Alias
     ContextLength = $ContextLength
     Port          = $Port
-    ExtraArgs     = $extraArgs
+    TunedArgs     = @($Tuned.Args)   # rewritten on every run of this script
+    ExtraArgs     = $extraArgs       # yours: kept, and passed after TunedArgs so they override them
 }
 New-Item -ItemType Directory -Force $LlamaRoot | Out-Null
 [IO.File]::WriteAllText($ConfigFile, ($config | ConvertTo-Json), (New-Object Text.UTF8Encoding($false)))
@@ -501,6 +587,32 @@ try {
     }
 }
 
+if ($passed -and $mmproj) {
+    # A small picture with a word on it: the model must read it back. Image processing runs on the CPU, so allow time.
+    try {
+        Add-Type -AssemblyName System.Drawing
+        $bmp = New-Object Drawing.Bitmap 320, 120
+        $g = [Drawing.Graphics]::FromImage($bmp)
+        $g.Clear([Drawing.Color]::White)
+        $g.DrawString('PELICAN', (New-Object Drawing.Font 'Arial', 32, ([Drawing.FontStyle]::Bold)), [Drawing.Brushes]::Black, 20, 30)
+        $ms = New-Object IO.MemoryStream
+        $bmp.Save($ms, [Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()
+        $imgBody = @{
+            model = $Choice.Alias; max_tokens = 1500
+            messages = @(@{ role = 'user'; content = @(
+                @{ type = 'image'; source = @{ type = 'base64'; media_type = 'image/png'; data = [Convert]::ToBase64String($ms.ToArray()) } },
+                @{ type = 'text'; text = 'What word is written in this image? Reply with just the word.' }) })
+        } | ConvertTo-Json -Depth 8
+        $r3 = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/messages" -Method Post -ContentType 'application/json' -Headers $headers -Body $imgBody -TimeoutSec 300
+        $seen = (($r3.content | Where-Object type -eq 'text').text -join ' ').Trim()
+        if ($seen -match '(?i)pelican') { Write-Ok "vision works: the model read '$seen' from a test image" }
+        else { Write-Caution "Vision test: the model answered '$seen' instead of PELICAN. Images may not be read reliably." }
+    } catch {
+        $msg = if ($_.ErrorDetails.Message) { $_.ErrorDetails.Message } else { $_.Exception.Message }
+        Write-Caution "Vision test failed: $msg. Text still works; to turn vision off, run the setup again with -NoVision."
+    }
+}
+
 Write-Host ''
 if ($passed) { Write-Host "Setup complete: $($Choice.Name) ($($Choice.Detail))." -ForegroundColor Green }
 else { Write-Host 'Setup finished, but the final test failed (see above).' -ForegroundColor Yellow }
@@ -512,5 +624,6 @@ Next:
   * llama-server is running now and holds the model in VRAM and RAM. To free that:  Stop-LocalQwen
   * To switch models, run Setup.cmd again. Downloaded models stay in $ModelsRoot, so switching back is quick.
   * Plain 'claude' still uses your normal Claude login.
-  * Server log: $LlamaRoot\llama-server.log
+  * Vision: $(if ($mmproj) { 'on. Paste screenshots into claude-local; a full-screen one takes about 25 s on the CPU, so crop when you can.' } else { 'off.' })
+  * Server log: $LlamaRoot\llama-server.log (the previous run's is llama-server.prev.log; after a crash, the cause is at its end)
 "@
